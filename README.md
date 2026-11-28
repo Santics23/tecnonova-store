@@ -69,21 +69,6 @@ cd backend && npm test
 cd frontend && npm test
 ```
 
-## Despliegue
-
-**Con Docker Compose:**
-
-```bash
-docker compose up --build
-```
-
-Tienda en `http://localhost:8080`, API en `http://localhost:4000`.
-
-**En la nube (alternativa gratuita):**
-
-1. API en Render (Web Service): raíz `backend`, comando de inicio `npm start`, variable `CORS_ORIGIN` con la URL del front-end.
-2. Front-end en Vercel o Netlify: raíz `frontend`, comando `npm run build`, carpeta de salida `dist`, variable `VITE_API_URL=https://<api>.onrender.com/api`. El archivo `vercel.json` redirige todas las rutas a `index.html` para que funcione React Router.
-
 ## Funcionalidades
 
 - Catálogo con búsqueda, filtro por categoría y orden por precio (filtros en la URL).
