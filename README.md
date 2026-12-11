@@ -4,7 +4,7 @@ Aplicación web de comercio electrónico para **TecnoNova**, tienda de tecnolog�
 Proyecto del curso *Electiva – Desarrollo de Aplicaciones Web*, Corporación Universitaria Iberoamericana.
 Actividad 4: Tecnología front-end en la construcción de una aplicación web II.
 
-**Autores:** Cristian Arismendy y Jairo Castillo · **Docente:** Diana Toquica
+**Autores:** Cristian Arismendy y Jairo Castillo · **Docente:** Diana Toquica.
 
 ## Estructura
 
