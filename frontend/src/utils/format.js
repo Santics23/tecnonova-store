@@ -18,14 +18,6 @@ export const orderStatusLabels = {
   cancelled: 'Cancelado'
 };
 
-export const orderStatusFlow = {
-  pending: ['paid', 'cancelled'],
-  paid: ['shipped', 'delivered', 'cancelled'],
-  shipped: ['delivered'],
-  delivered: [],
-  cancelled: []
-};
-
 export const paymentLabels = {
   card: 'Tarjeta débito/crédito',
   pse: 'PSE',

@@ -21,6 +21,7 @@ tags:
   - name: Pedidos
   - name: Garantías
   - name: Reportes
+  - name: Configuración
 paths:
   /api/auth/register:
     post:
@@ -62,6 +63,8 @@ paths:
                 $ref: '#/components/schemas/AuthResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
   /api/auth/me:
     get:
       tags: [Autenticación]
@@ -88,6 +91,18 @@ paths:
           description: Sesión cerrada
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/settings:
+    get:
+      tags: [Configuración]
+      summary: Consultar las reglas de negocio de la tienda
+      description: Costos de envío, medios de pago y entrega, y transiciones de estado permitidas. El frontend las usa para no duplicarlas.
+      responses:
+        '200':
+          description: Reglas vigentes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreSettings'
   /api/categories:
     get:
       tags: [Catálogo]
@@ -164,6 +179,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /api/products/{id}:
     get:
       tags: [Catálogo]
@@ -344,6 +361,7 @@ paths:
     patch:
       tags: [Garantías]
       summary: Cambiar el estado de una solicitud (administrador)
+      description: 'Transiciones permitidas: received → in_review | rejected; in_review → resolved | rejected. Los estados resolved y rejected son finales.'
       security:
         - bearerAuth: []
       parameters:
@@ -366,6 +384,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Warranty'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/reports/sales:
@@ -428,6 +448,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    TooManyRequests:
+      description: Demasiados intentos fallidos; el correo queda bloqueado temporalmente
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   schemas:
     Error:
       type: object
@@ -479,6 +505,10 @@ components:
       properties:
         token:
           type: string
+        expiresAt:
+          type: string
+          format: date-time
+          description: Fecha en que vence la sesión (8 horas después de iniciarla)
         user:
           $ref: '#/components/schemas/User'
     Category:
@@ -513,15 +543,19 @@ components:
           example: 4
         price:
           type: integer
+          minimum: 1
           example: 89000
         stock:
           type: integer
+          minimum: 0
           example: 10
         minStock:
           type: integer
+          minimum: 0
           example: 3
         warrantyMonths:
           type: integer
+          minimum: 0
           example: 6
         description:
           type: string
@@ -701,3 +735,35 @@ components:
                 type: integer
               minStock:
                 type: integer
+    StoreSettings:
+      type: object
+      properties:
+        shippingCost:
+          type: integer
+          example: 15000
+        freeShippingFrom:
+          type: integer
+          example: 300000
+        paymentMethods:
+          type: array
+          items:
+            type: string
+          example: [card, pse, cash_on_delivery]
+        deliveryMethods:
+          type: array
+          items:
+            type: string
+          example: [pickup, shipping]
+        orderStatusTransitions:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/OrderStatus'
+        warrantyStatusTransitions:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+              enum: [received, in_review, resolved, rejected]

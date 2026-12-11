@@ -1,28 +1,26 @@
 export function createReportService(db) {
-  function getSalesReport() {
-    const validOrders = db.orders.filter((order) => order.status !== 'cancelled');
-    const totalSales = validOrders.reduce((sum, order) => sum + order.total, 0);
-    const soldByProduct = new Map();
-
-    validOrders.forEach((order) => {
-      order.items.forEach(({ productId, name, quantity, price }) => {
-        const current = soldByProduct.get(productId) ?? { productId, name, quantity: 0, revenue: 0 };
-        current.quantity += quantity;
-        current.revenue += quantity * price;
-        soldByProduct.set(productId, current);
-      });
-    });
-
-    const topProducts = [...soldByProduct.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 5);
-    const lowStock = db.products
-      .filter((product) => product.stock <= product.minStock)
-      .map(({ id, sku, name, stock, minStock }) => ({ id, sku, name, stock, minStock }));
+  async function getSalesReport() {
+    const [[totals], [{ pendingOrders }], topProducts, lowStock] = await Promise.all([
+      db.query(`SELECT COALESCE(SUM(total), 0) AS "totalSales", COUNT(*) AS "ordersCount"
+                FROM orders WHERE status <> 'cancelled'`),
+      db.query(`SELECT COUNT(*) AS "pendingOrders" FROM orders WHERE status = 'pending'`),
+      db.query(`SELECT i.product_id AS "productId", MIN(i.name) AS name,
+                       SUM(i.quantity) AS quantity, SUM(i.quantity::bigint * i.price) AS revenue
+                FROM order_items i
+                JOIN orders o ON o.id = i.order_id
+                WHERE o.status <> 'cancelled'
+                GROUP BY i.product_id
+                ORDER BY quantity DESC, i.product_id
+                LIMIT 5`),
+      db.query(`SELECT id, sku, name, stock, min_stock AS "minStock"
+                FROM products WHERE stock <= min_stock ORDER BY id`)
+    ]);
 
     return {
-      totalSales,
-      ordersCount: validOrders.length,
-      averageTicket: validOrders.length ? Math.round(totalSales / validOrders.length) : 0,
-      pendingOrders: db.orders.filter((order) => order.status === 'pending').length,
+      totalSales: totals.totalSales,
+      ordersCount: totals.ordersCount,
+      averageTicket: totals.ordersCount ? Math.round(totals.totalSales / totals.ordersCount) : 0,
+      pendingOrders,
       topProducts,
       lowStock
     };

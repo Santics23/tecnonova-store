@@ -1,28 +1,50 @@
+import {
+  calculateShipping,
+  DELIVERY_METHODS,
+  FREE_SHIPPING_FROM,
+  ORDER_STATUS_TRANSITIONS,
+  PAYMENT_METHODS,
+  SHIPPING_COST
+} from '../config/storeRules.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/httpError.js';
+import { parseId } from '../utils/ids.js';
 
-export const SHIPPING_COST = 15000;
-export const FREE_SHIPPING_FROM = 300000;
-export const PAYMENT_METHODS = ['card', 'pse', 'cash_on_delivery'];
-export const DELIVERY_METHODS = ['pickup', 'shipping'];
+export { calculateShipping, DELIVERY_METHODS, FREE_SHIPPING_FROM, PAYMENT_METHODS, SHIPPING_COST };
 
-const STATUS_TRANSITIONS = {
-  pending: ['paid', 'cancelled'],
-  paid: ['shipped', 'delivered', 'cancelled'],
-  shipped: ['delivered'],
-  delivered: [],
-  cancelled: []
-};
+const ORDER_SELECT = `
+  SELECT o.id, o.number, o.user_id AS "userId", o.customer_name AS "customerName",
+         o.subtotal, o.shipping, o.total, o.payment_method AS "paymentMethod",
+         o.delivery_method AS "deliveryMethod", o.address, o.phone, o.status,
+         o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+         COALESCE((
+           SELECT json_agg(json_build_object(
+                    'productId', i.product_id, 'name', i.name, 'price', i.price,
+                    'quantity', i.quantity, 'warrantyMonths', i.warranty_months
+                  ) ORDER BY i.product_id)
+           FROM order_items i WHERE i.order_id = o.id
+         ), '[]'::json) AS items
+  FROM orders o`;
 
-export function calculateShipping(subtotal, deliveryMethod) {
-  if (deliveryMethod !== 'shipping' || subtotal >= FREE_SHIPPING_FROM) {
-    return 0;
-  }
-  return SHIPPING_COST;
+// Agrupa las líneas por producto para que las existencias se validen sobre la cantidad total pedida.
+function groupItems(items) {
+  const quantities = new Map();
+  items.forEach((item) => {
+    const productId = Number(item?.productId);
+    if (!Number.isSafeInteger(productId) || productId < 1) {
+      throw badRequest(`El producto ${item?.productId} no existe`);
+    }
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) {
+      throw badRequest(`Cantidad no válida para el producto ${productId}`);
+    }
+    quantities.set(productId, (quantities.get(productId) ?? 0) + item.quantity);
+  });
+  // Orden fijo por ID para que dos pedidos simultáneos bloqueen las filas en el mismo orden (evita interbloqueos).
+  return [...quantities].sort(([a], [b]) => a - b).map(([productId, quantity]) => ({ productId, quantity }));
 }
 
 export function createOrderService(db) {
-  function findOrder(id) {
-    const order = db.orders.find((item) => item.id === Number(id));
+  async function findOrder(executor, id) {
+    const [order] = await executor.query(`${ORDER_SELECT} WHERE o.id = $1`, [id]);
     if (!order) {
       throw notFound('El pedido no existe');
     }
@@ -30,19 +52,20 @@ export function createOrderService(db) {
   }
 
   function listOrders(user) {
-    const orders = user.role === 'admin' ? db.orders : db.orders.filter((order) => order.userId === user.id);
-    return [...orders].sort((a, b) => b.id - a.id);
+    return user.role === 'admin'
+      ? db.query(`${ORDER_SELECT} ORDER BY o.id DESC`)
+      : db.query(`${ORDER_SELECT} WHERE o.user_id = $1 ORDER BY o.id DESC`, [user.id]);
   }
 
-  function getOrder(id, user) {
-    const order = findOrder(id);
+  async function getOrder(id, user) {
+    const order = await findOrder(db, parseId(id, 'El pedido no existe'));
     if (user.role !== 'admin' && order.userId !== user.id) {
       throw forbidden('El pedido pertenece a otro cliente');
     }
     return order;
   }
 
-  function createOrder(user, { items, paymentMethod, deliveryMethod, address, phone } = {}) {
+  async function createOrder(user, { items, paymentMethod, deliveryMethod, address, phone } = {}) {
     if (!Array.isArray(items) || items.length === 0) {
       throw badRequest('El pedido debe tener al menos un producto');
     }
@@ -52,76 +75,87 @@ export function createOrderService(db) {
     if (!DELIVERY_METHODS.includes(deliveryMethod)) {
       throw badRequest('Método de entrega no válido');
     }
-    if (deliveryMethod === 'shipping' && !address?.trim()) {
+    if (deliveryMethod === 'shipping' && (typeof address !== 'string' || !address.trim())) {
       throw badRequest('La dirección es obligatoria para envíos');
     }
     if (paymentMethod === 'cash_on_delivery' && deliveryMethod !== 'shipping') {
       throw badRequest('El pago contra entrega solo aplica para envíos');
     }
+    const requested = groupItems(items);
 
-    const orderItems = items.map(({ productId, quantity }) => {
-      const product = db.products.find((item) => item.id === Number(productId));
-      if (!product) {
-        throw badRequest(`El producto ${productId} no existe`);
+    // Todo el pedido ocurre en una transacción: si un producto no alcanza, no se descuenta nada.
+    return db.transaction(async (tx) => {
+      const lines = [];
+      for (const { productId, quantity } of requested) {
+        // El descuento es atómico: solo se aplica si hay existencias suficientes en ese momento.
+        const [product] = await tx.query(
+          `UPDATE products SET stock = stock - $2
+           WHERE id = $1 AND stock >= $2
+           RETURNING id, name, price, warranty_months AS "warrantyMonths"`,
+          [productId, quantity]
+        );
+        if (!product) {
+          const [existing] = await tx.query('SELECT name, stock FROM products WHERE id = $1', [productId]);
+          if (!existing) {
+            throw badRequest(`El producto ${productId} no existe`);
+          }
+          throw conflict(`No hay existencias suficientes de ${existing.name} (disponibles: ${existing.stock})`);
+        }
+        lines.push({ product, quantity });
       }
-      if (!Number.isInteger(quantity) || quantity < 1) {
-        throw badRequest(`Cantidad no válida para ${product.name}`);
+
+      const subtotal = lines.reduce((sum, { product, quantity }) => sum + product.price * quantity, 0);
+      const shipping = calculateShipping(subtotal, deliveryMethod);
+      const [{ id }] = await tx.query(
+        `INSERT INTO orders (user_id, customer_name, subtotal, shipping, total, payment_method, delivery_method, address, phone, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING id`,
+        [
+          user.id,
+          user.name,
+          subtotal,
+          shipping,
+          subtotal + shipping,
+          paymentMethod,
+          deliveryMethod,
+          deliveryMethod === 'shipping' ? address.trim() : null,
+          typeof phone === 'string' && phone.trim() ? phone.trim() : null,
+          paymentMethod === 'cash_on_delivery' ? 'pending' : 'paid'
+        ]
+      );
+      for (const { product, quantity } of lines) {
+        await tx.query(
+          `INSERT INTO order_items (order_id, product_id, name, price, quantity, warranty_months)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [id, product.id, product.name, product.price, quantity, product.warrantyMonths]
+        );
       }
-      if (product.stock < quantity) {
-        throw conflict(`No hay existencias suficientes de ${product.name} (disponibles: ${product.stock})`);
-      }
-      return { product, quantity };
+      return findOrder(tx, id);
     });
-
-    orderItems.forEach(({ product, quantity }) => {
-      product.stock -= quantity;
-    });
-
-    const subtotal = orderItems.reduce((sum, { product, quantity }) => sum + product.price * quantity, 0);
-    const shipping = calculateShipping(subtotal, deliveryMethod);
-    const id = Math.max(0, ...db.orders.map((order) => order.id)) + 1;
-    const order = {
-      id,
-      number: `TN-${String(id).padStart(5, '0')}`,
-      userId: user.id,
-      customerName: user.name,
-      items: orderItems.map(({ product, quantity }) => ({
-        productId: product.id,
-        name: product.name,
-        price: product.price,
-        quantity,
-        warrantyMonths: product.warrantyMonths
-      })),
-      subtotal,
-      shipping,
-      total: subtotal + shipping,
-      paymentMethod,
-      deliveryMethod,
-      address: deliveryMethod === 'shipping' ? address.trim() : null,
-      phone: phone?.trim() ?? null,
-      status: paymentMethod === 'cash_on_delivery' ? 'pending' : 'paid',
-      createdAt: new Date().toISOString()
-    };
-    db.orders.push(order);
-    return order;
   }
 
-  function updateStatus(id, status) {
-    const order = findOrder(id);
-    if (!STATUS_TRANSITIONS[order.status]?.includes(status)) {
-      throw badRequest(`No se puede pasar de "${order.status}" a "${status}"`);
-    }
-    if (status === 'cancelled') {
-      order.items.forEach(({ productId, quantity }) => {
-        const product = db.products.find((item) => item.id === productId);
-        if (product) {
-          product.stock += quantity;
-        }
-      });
-    }
-    order.status = status;
-    order.updatedAt = new Date().toISOString();
-    return order;
+  async function updateStatus(id, status) {
+    const orderId = parseId(id, 'El pedido no existe');
+    return db.transaction(async (tx) => {
+      // FOR UPDATE bloquea el pedido para que dos cambios simultáneos no devuelvan el inventario dos veces.
+      const [order] = await tx.query('SELECT status FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      if (!order) {
+        throw notFound('El pedido no existe');
+      }
+      if (!ORDER_STATUS_TRANSITIONS[order.status]?.includes(status)) {
+        throw badRequest(`No se puede pasar de "${order.status}" a "${status}"`);
+      }
+      if (status === 'cancelled') {
+        await tx.query(
+          `UPDATE products p SET stock = p.stock + i.quantity
+           FROM order_items i
+           WHERE i.order_id = $1 AND p.id = i.product_id`,
+          [orderId]
+        );
+      }
+      await tx.query('UPDATE orders SET status = $2, updated_at = now() WHERE id = $1', [orderId, status]);
+      return findOrder(tx, orderId);
+    });
   }
 
   return { listOrders, getOrder, createOrder, updateStatus };

@@ -1,9 +1,9 @@
 import { forbidden, unauthorized } from '../utils/httpError.js';
 
 export function createAuthMiddleware(authService) {
-  function authenticate(req, res, next) {
+  async function authenticate(req, res, next) {
     const [scheme, token] = (req.headers.authorization ?? '').split(' ');
-    const user = scheme === 'Bearer' ? authService.findUserByToken(token) : null;
+    const user = scheme === 'Bearer' ? await authService.findUserByToken(token) : null;
     if (!user) {
       return next(unauthorized());
     }

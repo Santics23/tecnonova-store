@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { createOrder } from '../api/orderService.js';
-import { ErrorMessage } from '../components/Feedback.jsx';
+import { ErrorMessage, Loader } from '../components/Feedback.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useCart } from '../context/CartContext.jsx';
+import { useCartSync } from '../hooks/useCartSync.js';
+import { useStoreSettings } from '../hooks/useStoreSettings.js';
 import { calculateShipping } from '../reducers/cartReducer.js';
 import { deliveryLabels, formatCurrency, paymentLabels } from '../utils/format.js';
 
@@ -17,6 +19,8 @@ export default function CheckoutPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
   const [placedOrder, setPlacedOrder] = useState(null);
+  const { adjusted } = useCartSync();
+  const { settings, loading: loadingSettings, error: settingsError, reload: reloadSettings } = useStoreSettings();
 
   if (placedOrder) {
     return <p className="alert alert--success">Pedido {placedOrder} registrado. Redirigiendo...</p>;
@@ -25,8 +29,17 @@ export default function CheckoutPage() {
     return <Navigate to="/cart" replace />;
   }
 
-  const shipping = calculateShipping(subtotal, form.deliveryMethod);
-  const availablePayments = form.deliveryMethod === 'shipping' ? Object.keys(paymentLabels) : ['card', 'pse'];
+  if (loadingSettings) {
+    return <Loader text="Preparando el pago..." />;
+  }
+  if (settingsError) {
+    return <ErrorMessage message={settingsError} onRetry={reloadSettings} />;
+  }
+
+  const shipping = calculateShipping(subtotal, form.deliveryMethod, settings);
+  const availablePayments = settings.paymentMethods.filter(
+    (method) => method !== 'cash_on_delivery' || form.deliveryMethod === 'shipping'
+  );
 
   function handleChange(event) {
     const { name, value, type, checked } = event.target;
@@ -67,14 +80,19 @@ export default function CheckoutPage() {
         <h1>Finalizar compra</h1>
         <p>Comprando como {user.name}</p>
       </div>
+      {adjusted && (
+        <p className="alert alert--warning" role="status">
+          Ajustamos tu pedido con las existencias y precios vigentes. Revisa el resumen antes de confirmar.
+        </p>
+      )}
       <form className="two-columns" onSubmit={handleSubmit}>
         <div className="card form">
           <fieldset>
             <legend>Entrega</legend>
-            {Object.entries(deliveryLabels).map(([value, label]) => (
+            {settings.deliveryMethods.map((value) => (
               <label key={value} className="radio">
                 <input type="radio" name="deliveryMethod" value={value} checked={form.deliveryMethod === value} onChange={handleChange} />
-                {label}
+                {deliveryLabels[value] ?? value}
               </label>
             ))}
           </fieldset>
@@ -96,7 +114,7 @@ export default function CheckoutPage() {
             {availablePayments.map((value) => (
               <label key={value} className="radio">
                 <input type="radio" name="paymentMethod" value={value} checked={form.paymentMethod === value} onChange={handleChange} />
-                {paymentLabels[value]}
+                {paymentLabels[value] ?? value}
               </label>
             ))}
             <p className="muted">El pago con tarjeta y PSE se simula en este prototipo; no se almacenan datos de tarjetas.</p>

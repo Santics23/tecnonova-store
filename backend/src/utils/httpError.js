@@ -10,3 +10,4 @@ export const unauthorized = (message = 'Debe iniciar sesión') => new HttpError(
 export const forbidden = (message = 'No tiene permisos para esta acción') => new HttpError(403, message);
 export const notFound = (message = 'Recurso no encontrado') => new HttpError(404, message);
 export const conflict = (message) => new HttpError(409, message);
+export const tooManyRequests = (message) => new HttpError(429, message);

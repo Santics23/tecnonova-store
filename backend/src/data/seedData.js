@@ -167,16 +167,45 @@ const products = [
   }
 ];
 
-export function createSeedData() {
-  return {
-    categories: structuredClone(categories),
-    products: structuredClone(products),
-    users: [
-      { id: 1, name: 'Administrador TecnoNova', email: 'admin@tecnonova.co', role: 'admin', passwordHash: hashPassword('Admin123*') },
-      { id: 2, name: 'Cliente de prueba', email: 'cliente@tecnonova.co', role: 'customer', passwordHash: hashPassword('Cliente123*') }
-    ],
-    orders: [],
-    warranties: [],
-    sessions: new Map()
-  };
+const users = [
+  { id: 1, name: 'Administrador TecnoNova', email: 'admin@tecnonova.co', role: 'admin', password: 'Admin123*' },
+  { id: 2, name: 'Cliente de prueba', email: 'cliente@tecnonova.co', role: 'customer', password: 'Cliente123*' }
+];
+
+// Inserta los datos de ejemplo con IDs fijos y ajusta las secuencias para que los nuevos registros continúen desde ahí.
+export async function seedDatabase(tx) {
+  for (const { id, name, slug, icon } of categories) {
+    await tx.query('INSERT INTO categories (id, name, slug, icon) VALUES ($1, $2, $3, $4)', [id, name, slug, icon]);
+  }
+  for (const product of products) {
+    await tx.query(
+      `INSERT INTO products (id, sku, name, brand, category_id, price, stock, min_stock, warranty_months, description, specs)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        product.id,
+        product.sku,
+        product.name,
+        product.brand,
+        product.categoryId,
+        product.price,
+        product.stock,
+        product.minStock,
+        product.warrantyMonths,
+        product.description,
+        JSON.stringify(product.specs)
+      ]
+    );
+  }
+  for (const { id, name, email, role, password } of users) {
+    await tx.query('INSERT INTO users (id, name, email, role, password_hash) VALUES ($1, $2, $3, $4, $5)', [
+      id,
+      name,
+      email,
+      role,
+      hashPassword(password)
+    ]);
+  }
+  for (const table of ['categories', 'products', 'users']) {
+    await tx.query(`SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT MAX(id) FROM ${table}))`);
+  }
 }

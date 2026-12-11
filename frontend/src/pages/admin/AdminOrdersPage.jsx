@@ -2,10 +2,12 @@ import { useState } from 'react';
 import { getOrders, updateOrderStatus } from '../../api/orderService.js';
 import { EmptyState, ErrorMessage, Loader } from '../../components/Feedback.jsx';
 import { useFetch } from '../../hooks/useFetch.js';
-import { deliveryLabels, formatCurrency, formatDate, orderStatusFlow, orderStatusLabels, paymentLabels } from '../../utils/format.js';
+import { useStoreSettings } from '../../hooks/useStoreSettings.js';
+import { deliveryLabels, formatCurrency, formatDate, orderStatusLabels, paymentLabels } from '../../utils/format.js';
 
 export default function AdminOrdersPage() {
   const { data: orders, setData: setOrders, loading, error, reload } = useFetch((signal) => getOrders(signal), []);
+  const { settings, loading: loadingSettings, error: settingsError, reload: reloadSettings } = useStoreSettings();
   const [statusFilter, setStatusFilter] = useState('');
   const [actionError, setActionError] = useState(null);
 
@@ -19,11 +21,11 @@ export default function AdminOrdersPage() {
     }
   }
 
-  if (loading) {
+  if (loading || loadingSettings) {
     return <Loader text="Cargando pedidos..." />;
   }
-  if (error) {
-    return <ErrorMessage message={error} onRetry={reload} />;
+  if (error || settingsError) {
+    return <ErrorMessage message={error ?? settingsError} onRetry={error ? reload : reloadSettings} />;
   }
 
   const visibleOrders = statusFilter ? orders.filter((order) => order.status === statusFilter) : orders;
@@ -54,7 +56,7 @@ export default function AdminOrdersPage() {
           <div className="order__footer">
             <strong>{formatCurrency(order.total)}</strong>
             <div className="inline-form">
-              {orderStatusFlow[order.status].map((status) => (
+              {(settings.orderStatusTransitions[order.status] ?? []).map((status) => (
                 <button
                   key={status}
                   type="button"

@@ -1,91 +1,145 @@
-import { badRequest, notFound } from '../utils/httpError.js';
+import { badRequest, conflict, notFound } from '../utils/httpError.js';
+import { isUniqueViolation, parseId } from '../utils/ids.js';
+
+const PRODUCT_SELECT = `
+  SELECT p.id, p.sku, p.name, p.brand, p.category_id AS "categoryId", p.price, p.stock,
+         p.min_stock AS "minStock", p.warranty_months AS "warrantyMonths", p.description, p.specs,
+         json_build_object('id', c.id, 'name', c.name, 'slug', c.slug, 'icon', c.icon) AS category,
+         (p.stock <= p.min_stock) AS "lowStock"
+  FROM products p
+  JOIN categories c ON c.id = p.category_id`;
+
+// Búsqueda sin tildes: se normaliza el término en JavaScript y el texto en SQL con translate().
+// Se quitan las tildes antes de lower() porque con la intercalación "C" lower() solo cambia letras ASCII.
+const ACCENTED = 'áéíóúüñàèìòùÁÉÍÓÚÜÑÀÈÌÒÙ';
+const PLAIN = 'aeiouunaeiouAEIOUUNAEIOU';
 
 function normalizeText(value) {
-  return value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  return value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+}
+
+function escapeLike(value) {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+function requireText(value, field) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw badRequest(`El campo ${field} es obligatorio`);
+  }
+  return value.trim();
+}
+
+// Acepta números o textos numéricos; rechaza vacíos, booleanos, decimales y valores por debajo del mínimo.
+function toInteger(value, field, min) {
+  const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < min) {
+    throw badRequest(`El campo ${field} debe ser un número entero mayor o igual a ${min}`);
+  }
+  return number;
+}
+
+function optionalNumber(value) {
+  if (value === undefined || value === '') {
+    return null;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
 }
 
 export function createProductService(db) {
-  function withCategory(product) {
-    const category = db.categories.find((item) => item.id === product.categoryId);
-    return { ...product, category, lowStock: product.stock <= product.minStock };
-  }
-
   function listCategories() {
-    return db.categories;
+    return db.query('SELECT id, name, slug, icon FROM categories ORDER BY id');
   }
 
   function listProducts({ search, category, minPrice, maxPrice, sort } = {}) {
-    let result = db.products.map(withCategory);
-    if (search) {
-      const term = normalizeText(search);
-      result = result.filter((product) =>
-        normalizeText(`${product.name} ${product.brand} ${product.description}`).includes(term)
+    const conditions = [];
+    const params = [];
+    const addParam = (value) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+
+    if (typeof search === 'string' && search.trim()) {
+      const term = addParam(`%${escapeLike(normalizeText(search))}%`);
+      conditions.push(
+        `lower(translate(p.name || ' ' || p.brand || ' ' || p.description, '${ACCENTED}', '${PLAIN}')) LIKE ${term}`
       );
     }
-    if (category) {
-      result = result.filter((product) => product.category?.slug === category);
+    if (typeof category === 'string' && category) {
+      conditions.push(`c.slug = ${addParam(category)}`);
     }
-    if (minPrice) {
-      result = result.filter((product) => product.price >= Number(minPrice));
+    const min = optionalNumber(minPrice);
+    if (min !== null) {
+      conditions.push(`p.price >= ${addParam(min)}`);
     }
-    if (maxPrice) {
-      result = result.filter((product) => product.price <= Number(maxPrice));
+    const max = optionalNumber(maxPrice);
+    if (max !== null) {
+      conditions.push(`p.price <= ${addParam(max)}`);
     }
-    if (sort === 'price_asc') {
-      result.sort((a, b) => a.price - b.price);
-    }
-    if (sort === 'price_desc') {
-      result.sort((a, b) => b.price - a.price);
-    }
-    return result;
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const orderBy = { price_asc: 'p.price ASC, p.id', price_desc: 'p.price DESC, p.id' }[sort] ?? 'p.id';
+    return db.query(`${PRODUCT_SELECT} ${where} ORDER BY ${orderBy}`, params);
   }
 
-  function getProduct(id) {
-    const product = db.products.find((item) => item.id === Number(id));
+  async function getProduct(id) {
+    const productId = parseId(id, 'El producto no existe');
+    const [product] = await db.query(`${PRODUCT_SELECT} WHERE p.id = $1`, [productId]);
     if (!product) {
       throw notFound('El producto no existe');
     }
-    return withCategory(product);
+    return product;
   }
 
-  function createProduct(data = {}) {
-    const { sku, name, brand, categoryId, price, stock = 0, minStock = 0, description = '', specs = {}, warrantyMonths = 12 } = data;
-    if (!sku || !name || !brand || !categoryId || !price) {
-      throw badRequest('SKU, nombre, marca, categoría y precio son obligatorios');
+  async function createProduct(data = {}) {
+    const { stock = 0, minStock = 0, warrantyMonths = 12, description = '', specs = {} } = data;
+    const sku = requireText(data.sku, 'SKU');
+    const name = requireText(data.name, 'nombre');
+    const brand = requireText(data.brand, 'marca');
+    const categoryId = toInteger(data.categoryId, 'categoría', 1);
+    const price = toInteger(data.price, 'precio', 1);
+    const values = {
+      stock: toInteger(stock, 'existencias', 0),
+      minStock: toInteger(minStock, 'existencias mínimas', 0),
+      warrantyMonths: toInteger(warrantyMonths, 'meses de garantía', 0)
+    };
+    if (typeof description !== 'string') {
+      throw badRequest('La descripción debe ser texto');
     }
-    if (!db.categories.some((item) => item.id === Number(categoryId))) {
+    if (!specs || typeof specs !== 'object' || Array.isArray(specs)) {
+      throw badRequest('La ficha técnica debe ser un objeto');
+    }
+    const [category] = await db.query('SELECT id FROM categories WHERE id = $1', [categoryId]);
+    if (!category) {
       throw badRequest('La categoría no existe');
     }
-    if (db.products.some((item) => item.sku === sku)) {
-      throw badRequest('Ya existe un producto con ese SKU');
+
+    try {
+      const [{ id }] = await db.query(
+        `INSERT INTO products (sku, name, brand, category_id, price, stock, min_stock, warranty_months, description, specs)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING id`,
+        [sku, name, brand, categoryId, price, values.stock, values.minStock, values.warrantyMonths, description.trim(), JSON.stringify(specs)]
+      );
+      return getProduct(id);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw conflict('Ya existe un producto con ese SKU');
+      }
+      throw error;
     }
-    const product = {
-      id: Math.max(0, ...db.products.map((item) => item.id)) + 1,
-      sku,
-      name,
-      brand,
-      categoryId: Number(categoryId),
-      price: Number(price),
-      stock: Number(stock),
-      minStock: Number(minStock),
-      warrantyMonths: Number(warrantyMonths),
-      description,
-      specs
-    };
-    db.products.push(product);
-    return withCategory(product);
   }
 
-  function updateStock(id, stock) {
-    const product = db.products.find((item) => item.id === Number(id));
-    if (!product) {
-      throw notFound('El producto no existe');
-    }
-    if (!Number.isInteger(stock) || stock < 0) {
+  async function updateStock(id, stock) {
+    const productId = parseId(id, 'El producto no existe');
+    if (!Number.isSafeInteger(stock) || stock < 0) {
       throw badRequest('Las existencias deben ser un número entero mayor o igual a cero');
     }
-    product.stock = stock;
-    return withCategory(product);
+    const updated = await db.query('UPDATE products SET stock = $2 WHERE id = $1 RETURNING id', [productId, stock]);
+    if (updated.length === 0) {
+      throw notFound('El producto no existe');
+    }
+    return getProduct(productId);
   }
 
   return { listCategories, listProducts, getProduct, createProduct, updateStock };
